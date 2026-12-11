@@ -1,0 +1,20 @@
+name: GTFS compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo test --all-targets
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resolved-cargo-lock
+          path: Cargo.lock

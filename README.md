@@ -7,7 +7,7 @@ This runtime inserts trip IDs into the Passio realtime feed for the Irvine Conne
 The Passio realtime feed provides accurate vehicle positions, latitude, and heading but lacks accurate trip assignment. This service:
 
 1. Downloads the static GTFS schedule
-2. Polls vehicle positions every half-second
+2. Polls vehicle positions directly every five seconds, backing off on failures
 3. Assigns trip IDs by tracking which stops each vehicle passes
 4. Serves enhanced GTFS-RT via HTTP
 
@@ -76,7 +76,7 @@ src/
 │   ├── history.rs       # VehicleState, position history, state persistence
 │   └── updates.rs       # GTFS-RT TripUpdate generation from Viterbi-matched stops
 ├── realtime/
-│   └── fetcher.rs       # Polling loop with proxy rotation
+│   └── fetcher.rs       # Direct polling loop with bounded retries
 └── api/
     └── server.rs        # HTTP server
 ```

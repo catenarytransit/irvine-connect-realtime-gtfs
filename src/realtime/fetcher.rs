@@ -2,67 +2,13 @@ use crate::gtfs::GtfsData;
 use crate::matcher::{VehicleStateManager, algorithm, updates};
 use prost::Message;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
 const REALTIME_URL: &str =
     "https://passio3.com/irvine/passioTransit/gtfs/realtime/vehiclePositions";
-const FETCH_INTERVAL_MS: u64 = 500;
-const PROXY_LIST_URL: &str =
-    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/US/data.txt";
-
-struct ProxyManager {
-    clients: Vec<reqwest::Client>,
-    current_index: AtomicUsize,
-}
-
-impl ProxyManager {
-    async fn new(proxy_url: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut clients = Vec::new();
-        clients.push(reqwest::Client::new());
-
-        let fallback_client = reqwest::Client::new();
-        let proxies_response = fallback_client.get(proxy_url).send().await;
-        if let Ok(resp) = proxies_response {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    for line in text.lines() {
-                        let line = line.trim();
-                        if line.is_empty() || line.starts_with('#') {
-                            continue;
-                        }
-                        if let Ok(proxy) = reqwest::Proxy::all(line) {
-                            if let Ok(client) = reqwest::Client::builder().proxy(proxy).build() {
-                                clients.push(client);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        use rand::seq::SliceRandom;
-        use rand::thread_rng;
-        clients.shuffle(&mut thread_rng());
-
-        println!("Loaded {} proxy clients", clients.len());
-
-        Ok(Self {
-            clients,
-            current_index: AtomicUsize::new(0),
-        })
-    }
-
-    fn get_client(&self) -> &reqwest::Client {
-        let idx = self.current_index.load(Ordering::Relaxed) % self.clients.len();
-        &self.clients[idx]
-    }
-
-    fn rotate_client(&self) {
-        self.current_index.fetch_add(1, Ordering::Relaxed);
-    }
-}
+const FETCH_INTERVAL_MS: u64 = 5_000;
+const MAX_FAILURE_DELAY_MS: u64 = 60_000;
 
 pub async fn run_fetcher(
     gtfs: Arc<GtfsData>,
@@ -74,13 +20,20 @@ pub async fn run_fetcher(
         "Starting realtime fetcher, polling every {}ms",
         FETCH_INTERVAL_MS
     );
-    let proxy_manager = ProxyManager::new(PROXY_LIST_URL).await.unwrap_or_else(|_| {
-        println!("Failed to setup proxies, falling back to direct client");
-        ProxyManager {
-            clients: vec![reqwest::Client::new()],
-            current_index: AtomicUsize::new(0),
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("Failed to build direct HTTP client: {e:#?}");
+            return;
         }
-    });
+    };
+    println!("Using direct HTTP connection to Passio");
+    let mut delay_ms = FETCH_INTERVAL_MS;
 
     let mut current_iteration = 0;
 
@@ -96,7 +49,7 @@ pub async fn run_fetcher(
             tokio::time::sleep(Duration::from_millis(10000)).await;
         } else {
             match fetch_and_process(
-                &proxy_manager,
+                &client,
                 &gtfs,
                 &states,
                 &current_feed,
@@ -106,9 +59,19 @@ pub async fn run_fetcher(
             {
                 Ok(count) => {
                     println!("Processed {} vehicles", count);
+                    delay_ms = FETCH_INTERVAL_MS;
                 }
                 Err(e) => {
-                    eprintln!("Fetch error: {}", e);
+                    let rate_limited = e
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status)
+                        == Some(reqwest::StatusCode::TOO_MANY_REQUESTS);
+                    delay_ms = if rate_limited {
+                        MAX_FAILURE_DELAY_MS
+                    } else {
+                        (delay_ms * 2).min(MAX_FAILURE_DELAY_MS)
+                    };
+                    eprintln!("Direct fetch error (retry in {delay_ms}ms): {e:#?}");
                 }
             }
         }
@@ -123,36 +86,18 @@ pub async fn run_fetcher(
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(FETCH_INTERVAL_MS)).await;
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 }
 
 async fn fetch_and_process(
-    proxy_manager: &ProxyManager,
+    client: &reqwest::Client,
     gtfs: &GtfsData,
     states: &RwLock<VehicleStateManager>,
     current_feed: &RwLock<Option<gtfs_realtime::FeedMessage>>,
     trip_updates_feed: &RwLock<Option<gtfs_realtime::FeedMessage>>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    let client = proxy_manager.get_client();
-
-    let response_result = client.get(REALTIME_URL).send().await;
-    let response = match response_result {
-        Ok(res) => res,
-        Err(e) => {
-            proxy_manager.rotate_client();
-            return Err(e.into());
-        }
-    };
-
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        proxy_manager.rotate_client();
-        return Err("429 Too Many Requests, rotating proxy".into());
-    } else if !response.status().is_success() {
-        let status = response.status();
-        proxy_manager.rotate_client();
-        return Err(format!("HTTP Error: {}", status).into());
-    }
+    let response = client.get(REALTIME_URL).send().await?.error_for_status()?;
 
     let bytes = response.bytes().await?;
 

@@ -1,11 +1,15 @@
 use crate::gtfs::Trip;
-use crate::matcher::history::TimestampedPosition;
+use crate::matcher::history::{ConfirmedProgress, TimestampedPosition};
 use crate::matcher::proximity::haversine_distance;
 
 const GPS_SIGMA_Z: f64 = 25.0;
 const TRANSITION_BETA: f64 = 200.0;
 const STATE_WINDOW: usize = 15;
 const MIN_EMISSION_LOG: f64 = -50.0;
+const OBSERVED_STOP_RADIUS_METERS: f64 = 45.0;
+const MOTION_DEADBAND_METERS: f64 = 10.0;
+const MAX_BUS_SPEED_MPS: f64 = 35.0;
+const PROGRESS_SLACK_METERS: f64 = 90.0;
 // Temporal: tolerance window (seconds) before penalizing schedule deviation
 const TEMPORAL_TOLERANCE_SECS: f64 = 900.0;
 // Temporal: rate of decay beyond the tolerance window
@@ -60,6 +64,17 @@ pub fn viterbi_score(
     trip: &Trip,
     date_str: &str,
 ) -> ViterbiResult {
+    viterbi_score_anchored(positions, trip, date_str, None)
+}
+
+/// When anchored, the first observation must be the persisted anchor position.
+/// The rolling history cannot reinitialize the vehicle to an earlier occurrence.
+pub fn viterbi_score_anchored(
+    positions: &[&TimestampedPosition],
+    trip: &Trip,
+    date_str: &str,
+    anchor: Option<&ConfirmedProgress>,
+) -> ViterbiResult {
     let empty = || ViterbiResult {
         score: 0.0,
         matched_stops: vec![None; trip.stop_times.len()],
@@ -71,6 +86,13 @@ pub fn viterbi_score(
     }
 
     let base_ts = service_day_base(date_str);
+    let anchor = anchor.filter(|a| a.stop_index < num_stops);
+    // Once identified, compare relative schedule progress rather than biasing
+    // the path back toward an on-time (but geographically ambiguous) occurrence.
+    let base_ts = anchor
+        .and_then(|a| trip.stop_times[a.stop_index].arrival_time_secs
+            .map(|scheduled| a.position.timestamp as i64 - i64::from(scheduled)))
+        .or(base_ts);
     let stop_coords = &trip.stop_coords;
     let cumulative = &trip.cumulative_distances;
 
@@ -94,9 +116,9 @@ pub fn viterbi_score(
     let first_pos = positions[0];
     let mut init_best_j = 0;
     let mut init_best_log = f64::NEG_INFINITY;
-    let hi = num_stops.min(STATE_WINDOW * 2);
+    let (lo, hi) = anchor.map_or((0, num_stops), |a| (a.stop_index, a.stop_index + 1));
 
-    for j in 0..hi {
+    for j in lo..hi {
         if let Some((slat, slon)) = stop_coords[j] {
             let dist = haversine_distance(first_pos.lat, first_pos.lon, slat, slon);
             let log_ep =
@@ -118,12 +140,23 @@ pub fn viterbi_score(
 
     window_center = init_best_j;
 
+    // Distance budget from the confirmed stop, counting displacement only
+    // after exceeding the GPS-noise deadband. Repeated stationary samples
+    // cannot accumulate kilometres of artificial travel.
+    let mut motion_reference = first_pos;
+    let mut travelled = 0.0;
     // === Recursion ===
     for t in 1..positions.len() {
         let pos = positions[t];
         let prev_pos = positions[t - 1];
         let d_euclidean = haversine_distance(prev_pos.lat, prev_pos.lon, pos.lat, pos.lon);
 
+        let displacement = haversine_distance(motion_reference.lat, motion_reference.lon, pos.lat, pos.lon);
+        if displacement >= MOTION_DEADBAND_METERS {
+            let elapsed = pos.timestamp.saturating_sub(motion_reference.timestamp) as f64;
+            travelled += displacement.min(MAX_BUS_SPEED_MPS * elapsed);
+            motion_reference = pos;
+        }
         let gps_dlat = pos.lat - prev_pos.lat;
         let gps_dlon = pos.lon - prev_pos.lon;
         let gps_mag = (gps_dlat * gps_dlat + gps_dlon * gps_dlon).sqrt();
@@ -132,10 +165,25 @@ pub fn viterbi_score(
         let mut step_best_j = window_center;
         let mut step_best_log = f64::NEG_INFINITY;
 
-        let j_lo = window_center.saturating_sub(STATE_WINDOW);
-        let j_hi = (window_center + STATE_WINDOW + 1).min(num_stops);
+        // Without a confirmed anchor retain both occurrences of an
+        // overlapping road until subsequent movement disambiguates them.
+        // Limit predecessor distance instead of pruning around the current
+        // best stop (which may still be in the wrong direction).
+        let (j_lo, j_hi) = if anchor.is_some() {
+            (window_center.saturating_sub(STATE_WINDOW),
+             (window_center + STATE_WINDOW + 1).min(num_stops))
+        } else {
+            (0, num_stops)
+        };
 
         for j in j_lo..j_hi {
+            if let Some(a) = anchor {
+                if j < a.stop_index
+                    || route_distance(cumulative, a.stop_index, j) > travelled * 1.4 + PROGRESS_SLACK_METERS
+                {
+                    continue;
+                }
+            }
             let (slat, slon) = match stop_coords[j] {
                 Some(c) => c,
                 None => continue,
@@ -151,12 +199,28 @@ pub fn viterbi_score(
             let mut best_prev_log = f64::NEG_INFINITY;
             let mut best_prev_i = j;
 
-            for i in j_lo..i_hi {
+            let i_lo = j_lo.max(j.saturating_sub(STATE_WINDOW));
+            for i in i_lo..i_hi {
                 if prev_log_prob[i] == f64::NEG_INFINITY {
                     continue;
                 }
 
                 let d_route = route_distance(cumulative, i, j);
+                if i != j {
+                    // Discrete stop states approximate positions between stops.
+                    // Account for both GPS-to-stop residuals before rejecting
+                    // physically impossible jumps rather than limiting the
+                    // entire stop spacing to one five-second sample.
+                    if let Some((ilat, ilon)) = stop_coords[i] {
+                        let prev_residual = haversine_distance(prev_pos.lat, prev_pos.lon, ilat, ilon);
+                        let elapsed = pos.timestamp.saturating_sub(prev_pos.timestamp) as f64;
+                        let feasible = d_euclidean.min(MAX_BUS_SPEED_MPS * elapsed)
+                            + prev_residual + dist + PROGRESS_SLACK_METERS;
+                        if d_route > feasible {
+                            continue;
+                        }
+                    }
+                }
                 let log_tp = (log_transition_normalizer
                     - (d_route - d_euclidean).abs() * inv_transition_beta)
                     .max(MIN_EMISSION_LOG);
@@ -171,7 +235,7 @@ pub fn viterbi_score(
                         let dot = gps_dlat * route_dlat + gps_dlon * route_dlon;
                         let route_mag = (route_dlat * route_dlat + route_dlon * route_dlon).sqrt();
 
-                        if gps_mag > 1e-9 && route_mag > 1e-9 {
+                        if d_euclidean >= MOTION_DEADBAND_METERS && gps_mag > 1e-9 && route_mag > 1e-9 {
                             let cos_angle = (dot / (gps_mag * route_mag)).clamp(-1.0, 1.0);
                             let factor = ((1.0 + cos_angle) / 2.0).powi(2);
                             factor.max(0.01).ln()
@@ -236,8 +300,15 @@ pub fn viterbi_score(
 
     let mut matched_stops: Vec<Option<u64>> = vec![None; num_stops];
     for (obs_idx, &stop_idx) in winning_path.iter().enumerate() {
-        if matched_stops[stop_idx].is_none() {
-            matched_stops[stop_idx] = Some(positions[obs_idx].timestamp);
+        // Viterbi states also represent between-stop movement. Only a
+        // physically nearby observation is evidence of a stop arrival.
+        let pos = positions[obs_idx];
+        if matched_stops[stop_idx].is_none()
+            && stop_coords[stop_idx].is_some_and(|(lat, lon)| {
+                haversine_distance(pos.lat, pos.lon, lat, lon) <= OBSERVED_STOP_RADIUS_METERS
+            })
+        {
+            matched_stops[stop_idx] = Some(pos.timestamp);
         }
     }
 

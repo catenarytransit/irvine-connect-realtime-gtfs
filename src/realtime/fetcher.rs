@@ -1,6 +1,7 @@
 use crate::gtfs::GtfsData;
 use crate::matcher::{VehicleStateManager, algorithm, updates};
 use prost::Message;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -36,6 +37,7 @@ pub async fn run_fetcher(
     let mut delay_ms = FETCH_INTERVAL_MS;
 
     let mut current_iteration = 0;
+    let mut previous_active_ids = HashSet::new();
 
     loop {
         let now_utc = jiff::Timestamp::now();
@@ -54,6 +56,7 @@ pub async fn run_fetcher(
                 &states,
                 &current_feed,
                 &trip_updates_feed,
+                &mut previous_active_ids,
             )
             .await
             {
@@ -96,6 +99,7 @@ async fn fetch_and_process(
     states: &RwLock<VehicleStateManager>,
     current_feed: &RwLock<Option<gtfs_realtime::FeedMessage>>,
     trip_updates_feed: &RwLock<Option<gtfs_realtime::FeedMessage>>,
+    previous_active_ids: &mut HashSet<String>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let response = client.get(REALTIME_URL).send().await?.error_for_status()?;
 
@@ -112,6 +116,7 @@ async fn fetch_and_process(
 
     let mut new_entities = Vec::new();
     let mut vehicle_count = 0;
+    let mut active_ids = HashSet::new();
 
     {
         let mut state_manager = states.write().await;
@@ -141,12 +146,27 @@ async fn fetch_and_process(
                         state.source_id = source_id;
                     }
 
+                    // Vehicle-specific timestamps distinguish a fresh GPS fix
+                    // from a repeated position in a newly timestamped feed.
+                    let observation_timestamp = vehicle.timestamp.filter(|&ts| ts != 0).unwrap_or(timestamp);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_secs();
+                    if !position.latitude.is_finite() || !position.longitude.is_finite()
+                        || position.latitude.abs() > 90.0 || position.longitude.abs() > 180.0
+                        || observation_timestamp > now.saturating_add(30)
+                        || now.saturating_sub(observation_timestamp)
+                            > crate::matcher::history::MAX_TELEMETRY_AGE_SECS
+                    {
+                        continue;
+                    }
+                    active_ids.insert(vehicle_id.clone());
                     any_position_changed |= algorithm::update_vehicle_state(
                         state,
                         position.latitude as f64,
                         position.longitude as f64,
                         position.bearing,
-                        timestamp,
+                        observation_timestamp,
                         gtfs,
                     );
                 }
@@ -154,9 +174,12 @@ async fn fetch_and_process(
         }
 
         // Pass 2: Perform global assignment only when at least one observation changed.
-        if any_position_changed {
-            algorithm::perform_global_assignment(&mut state_manager, gtfs);
+        // An unchanged observation can still accompany a changed active
+        // fleet. Use the current snapshot, not every saved vehicle state.
+        if any_position_changed || *previous_active_ids != active_ids {
+            algorithm::perform_global_assignment(&mut state_manager, gtfs, &active_ids);
         }
+        *previous_active_ids = active_ids.clone();
 
         // Pass 3: Construct new feed entities with assigned trips
         for entity in &feed.entity {
@@ -169,11 +192,13 @@ async fn fetch_and_process(
                     .unwrap_or_else(|| entity.id.clone());
 
                 if let Some(state) = state_manager.get(&vehicle_id) {
-                    let new_vehicle = create_enhanced_vehicle(
-                        vehicle,
-                        state.assigned_trip_id.as_deref(),
-                        state.assigned_start_date.as_deref(),
-                    );
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_secs();
+                    if !active_ids.contains(&vehicle_id) || !state.is_fresh(now) {
+                        continue;
+                    }
+                    let new_vehicle = create_enhanced_vehicle(vehicle, state, gtfs);
 
                     new_entities.push(gtfs_realtime::FeedEntity {
                         id: entity.id.clone(),
@@ -211,7 +236,7 @@ async fn fetch_and_process(
     {
         let state_manager = states.read().await;
 
-        let updates_msg = updates::generate_trip_updates(&gtfs, &state_manager);
+        let updates_msg = updates::generate_trip_updates(&gtfs, &state_manager, &active_ids);
         let mut updates_lock = trip_updates_feed.write().await;
         *updates_lock = Some(updates_msg);
     }
@@ -221,15 +246,20 @@ async fn fetch_and_process(
 
 fn create_enhanced_vehicle(
     original: &gtfs_realtime::VehiclePosition,
-    trip_id: Option<&str>,
-    start_date: Option<&str>,
+    state: &crate::matcher::history::VehicleState,
+    gtfs: &GtfsData,
 ) -> gtfs_realtime::VehiclePosition {
-    let trip = trip_id.map(|tid| gtfs_realtime::TripDescriptor {
-        trip_id: Some(tid.to_string()),
-        route_id: Some("5956".to_string()),
+    // The upstream feed and our static GTFS can use different stop IDs and
+    // sequences. Publish progress from the same matcher as TripUpdates.
+    let matched_trip = state.confirmed_progress.as_ref()
+        .and_then(|_| state.assigned_trip_id.as_deref())
+        .and_then(|id| gtfs.get_trip_by_id(id));
+    let trip = matched_trip.map(|matched| gtfs_realtime::TripDescriptor {
+        trip_id: Some(matched.trip_id.clone()),
+        route_id: Some(matched.route_id.clone()),
         direction_id: None,
         start_time: None,
-        start_date: start_date.map(|s| s.to_string()),
+        start_date: state.assigned_start_date.clone(),
         schedule_relationship: None,
         modified_trip: None,
     });
@@ -244,14 +274,31 @@ fn create_enhanced_vehicle(
             wheelchair_accessible: v.wheelchair_accessible,
         });
 
+    let (current_stop_sequence, stop_id, current_status) = matched_trip
+        .zip(state.confirmed_progress.as_ref())
+        .and_then(|(trip, progress)| {
+            use gtfs_realtime::vehicle_position::VehicleStopStatus;
+            let dwelling = state.stationary_anchor.as_ref().is_some_and(|anchor| {
+                trip.stop_coords.get(progress.stop_index).copied().flatten()
+                    .is_some_and(|(lat, lon)| {
+                        crate::matcher::proximity::haversine_distance(anchor.lat, anchor.lon, lat, lon) <= 45.0
+                    })
+            });
+            let idx = if dwelling { progress.stop_index } else { progress.stop_index + 1 };
+            trip.stop_times.get(idx).map(|st| {
+                let status = if dwelling { VehicleStopStatus::StoppedAt } else { VehicleStopStatus::InTransitTo };
+                (Some(st.sequence), Some(st.stop_id.clone()), Some(status as i32))
+            })
+        }).unwrap_or((None, None, None));
+
     gtfs_realtime::VehiclePosition {
         trip,
         vehicle,
         position: original.position.clone(),
-        current_stop_sequence: original.current_stop_sequence,
-        stop_id: original.stop_id.clone(),
-        current_status: original.current_status,
-        timestamp: original.timestamp,
+        current_stop_sequence,
+        stop_id,
+        current_status,
+        timestamp: state.position_history.back().map(|p| p.timestamp),
         congestion_level: original.congestion_level,
         occupancy_status: original.occupancy_status,
         occupancy_percentage: original.occupancy_percentage,

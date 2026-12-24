@@ -1,3 +1,4 @@
+use crate::matcher::proximity::haversine_distance;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -7,6 +8,12 @@ use std::io::{BufReader, BufWriter};
 const HISTORY_DURATION_SECS: u64 = 60 * 60;
 //Memory count, items greater than this size will be dropped
 const MAX_POSITION_HISTORY: usize = 3600;
+pub const MAX_TELEMETRY_AGE_SECS: u64 = 120;
+const STATIONARY_RADIUS_METERS: f64 = 25.0;
+const RESUME_RADIUS_METERS: f64 = 35.0;
+const STATIONARY_WINDOW_SECS: u64 = 25;
+const MIN_STATIONARY_SECS: u64 = 15;
+const STATIONARY_SPEED_MPS: f64 = 1.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimestampedPosition {
@@ -14,6 +21,13 @@ pub struct TimestampedPosition {
     pub lon: f64,
     pub bearing: Option<f32>,
     pub timestamp: u64,
+}
+
+/// A physically observed stop occurrence, scoped to the assigned trip and service date.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmedProgress {
+    pub stop_index: usize,
+    pub position: TimestampedPosition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +53,10 @@ pub struct VehicleState {
     /// Trip-update generation consumes this instead of rerunning Viterbi.
     #[serde(default)]
     pub matched_stop_timestamps: Vec<Option<u64>>,
+    #[serde(default)]
+    pub confirmed_progress: Option<ConfirmedProgress>,
+    #[serde(default)]
+    pub stationary_anchor: Option<TimestampedPosition>,
 }
 
 impl VehicleState {
@@ -59,6 +77,8 @@ impl VehicleState {
             last_terminus_departure: None,
             debug_trip_candidates: Vec::new(),
             matched_stop_timestamps: Vec::new(),
+            confirmed_progress: None,
+            stationary_anchor: None,
         }
     }
 
@@ -69,13 +89,17 @@ impl VehicleState {
         bearing: Option<f32>,
         timestamp: u64,
     ) -> bool {
-        if self.position_history.back().map_or(false, |last| {
-            last.timestamp == timestamp
-                && last.lat == lat
-                && last.lon == lon
-                && last.bearing == bearing
-        }) {
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
             return false;
+        }
+        if let Some(last) = self.position_history.back() {
+            // A repeated or out-of-order vehicle timestamp is not new motion evidence.
+            if timestamp <= last.timestamp {
+                return false;
+            }
+            if timestamp - last.timestamp > MAX_TELEMETRY_AGE_SECS {
+                self.expire_tracking();
+            }
         }
 
         self.position_history.push_back(TimestampedPosition {
@@ -99,7 +123,56 @@ impl VehicleState {
             self.position_history.pop_front();
         }
 
+        self.update_stationary_anchor();
         true
+    }
+
+    pub fn is_fresh(&self, now: u64) -> bool {
+        self.position_history.back().is_some_and(|p| {
+            p.timestamp <= now.saturating_add(30)
+                && now.saturating_sub(p.timestamp) <= MAX_TELEMETRY_AGE_SECS
+        })
+    }
+
+    pub fn expire_tracking(&mut self) {
+        self.clear_for_new_trip();
+        self.clear_position_history();
+        self.previous_trip_id = None;
+        self.last_terminus_departure = None;
+    }
+
+    fn update_stationary_anchor(&mut self) {
+        let Some(latest) = self.position_history.back() else { return };
+        if let Some(anchor) = &self.stationary_anchor {
+            if haversine_distance(anchor.lat, anchor.lon, latest.lat, latest.lon)
+                <= RESUME_RADIUS_METERS
+            {
+                return;
+            }
+            self.stationary_anchor = None;
+        }
+
+        let cutoff = latest.timestamp.saturating_sub(STATIONARY_WINDOW_SECS);
+        let recent: Vec<_> = self.position_history.iter()
+            .filter(|p| p.timestamp >= cutoff)
+            .collect();
+        let Some(first) = recent.first() else { return };
+        if recent.len() < 3 || latest.timestamp - first.timestamp < MIN_STATIONARY_SECS {
+            return;
+        }
+        if recent.iter().any(|p| {
+            haversine_distance(first.lat, first.lon, p.lat, p.lon) > STATIONARY_RADIUS_METERS
+        }) {
+            return;
+        }
+        let mut speeds: Vec<_> = recent.windows(2).map(|pair| {
+            haversine_distance(pair[0].lat, pair[0].lon, pair[1].lat, pair[1].lon)
+                / (pair[1].timestamp - pair[0].timestamp) as f64
+        }).collect();
+        speeds.sort_by(f64::total_cmp);
+        if speeds[speeds.len() / 2] <= STATIONARY_SPEED_MPS {
+            self.stationary_anchor = Some((**first).clone());
+        }
     }
 
     pub fn record_stop_visit(&mut self, stop_id: &str, timestamp: u64) {
@@ -124,6 +197,7 @@ impl VehicleState {
         self.route_id = None;
         self.trip_confidence = 0.0;
         self.matched_stop_timestamps.clear();
+        self.confirmed_progress = None;
     }
 
     /// Called when we detect the vehicle has departed terminus on a new trip.
@@ -135,6 +209,8 @@ impl VehicleState {
         self.visited_stops.clear();
         self.stop_visit_timestamps.clear();
         self.matched_stop_timestamps.clear();
+        self.confirmed_progress = None;
+        self.stationary_anchor = None;
         // route_id will be updated by the next assignment loop if needed,
         // but ideally we should set it here if we knew it.
         // For now, the global assignment loop will handle setting route_id.
@@ -152,13 +228,20 @@ impl VehicleState {
             return;
         }
 
-        for (cached, new_match) in self
-            .matched_stop_timestamps
-            .iter_mut()
-            .zip(matched_stops.iter())
-        {
-            if cached.is_none() {
-                *cached = *new_match;
+        // Never backfill a previously skipped stop using a later GPS observation.
+        // An accepted arrival is immutable, and new arrivals must be chronological.
+        let mut last = self.matched_stop_timestamps.iter().rposition(Option::is_some);
+        let mut last_ts = last.and_then(|idx| self.matched_stop_timestamps[idx]).unwrap_or(0);
+        for (idx, new_match) in matched_stops.iter().enumerate() {
+            if last.is_some_and(|previous| idx <= previous) {
+                continue;
+            }
+            if let Some(ts) = *new_match {
+                if ts >= last_ts {
+                    self.matched_stop_timestamps[idx] = Some(ts);
+                    last = Some(idx);
+                    last_ts = ts;
+                }
             }
         }
     }
@@ -166,6 +249,7 @@ impl VehicleState {
     /// Clear position history entirely (use when transitioning between blocks or long gaps)
     pub fn clear_position_history(&mut self) {
         self.position_history.clear();
+        self.stationary_anchor = None;
     }
 }
 

@@ -16,7 +16,11 @@ struct StopMotionEvidence {
     departure_timestamp: Option<u64>,
 }
 
-pub fn generate_trip_updates(gtfs: &GtfsData, states: &VehicleStateManager) -> FeedMessage {
+pub fn generate_trip_updates(
+    gtfs: &GtfsData,
+    states: &VehicleStateManager,
+    active_ids: &std::collections::HashSet<String>,
+) -> FeedMessage {
     let mut feed = FeedMessage::default();
 
     let current_time = SystemTime::now()
@@ -30,6 +34,9 @@ pub fn generate_trip_updates(gtfs: &GtfsData, states: &VehicleStateManager) -> F
     feed.header = header;
 
     for state in states.all_states() {
+        if !active_ids.contains(&state.vehicle_id) || !state.is_fresh(current_time) {
+            continue;
+        }
         if let Some(trip_id) = &state.assigned_trip_id {
             if let Some(trip_update) =
                 generate_single_trip_update(gtfs, state, trip_id, current_time)
@@ -75,6 +82,9 @@ fn generate_single_trip_update(
     trip_id: &str,
     current_time: u64,
 ) -> Option<gtfs_realtime::TripUpdate> {
+    if !state.is_fresh(current_time) {
+        return None;
+    }
     let trip = gtfs.get_trip_by_id(trip_id)?;
     let stop_times = &trip.stop_times;
     let date_str = state.assigned_start_date.as_ref()?;
@@ -111,6 +121,11 @@ fn generate_single_trip_update(
     }
 
     let last_visited_idx = matched_stops.iter().rposition(Option::is_some);
+    // Do not publish the legacy stop cache before a fresh, physically
+    // verified match has established a progress anchor.
+    if state.confirmed_progress.is_none() || last_visited_idx.is_none() {
+        return None;
+    }
 
     let current_stop_motion = last_visited_idx.and_then(|idx| {
         let arrival_ts = matched_stops[idx]?;
@@ -158,6 +173,15 @@ fn generate_single_trip_update(
         }
     }
 
+    // A bus holding between stops has not reached its next stop. Keep
+    // predicted future arrivals at or after now without recording a fake visit.
+    if let Some(next) = last_visited_idx
+        .and_then(|idx| stop_times.iter().skip(idx + 1).find_map(|st| st.arrival_time_secs))
+        .and_then(|secs| get_scheduled_timestamp(date_str, secs).ok())
+    {
+        propagated_delay = propagated_delay.max(clamp_delay(current_time as i64 - next as i64));
+    }
+
     // Build stop time updates
     let mut stop_time_updates = Vec::new();
 
@@ -174,6 +198,15 @@ fn generate_single_trip_update(
         }
         stu.stop_id = Some(st.stop_id.clone());
 
+        if matched_stops[i].is_none() && last_visited_idx.is_some_and(|idx| i < idx) {
+            // We passed this occurrence without an observed arrival; never
+            // publish a synthetic historical event using today's live delay.
+            stu.schedule_relationship = Some(
+                gtfs_realtime::trip_update::stop_time_update::ScheduleRelationship::NoData as i32,
+            );
+            stop_time_updates.push(stu);
+            continue;
+        }
         if let Some(actual_arrival_ts) = matched_stops[i] {
             // Arrival is an immutable observed event. Do not slide it forward
             // merely because the bus continues to sit at the stop.
@@ -241,7 +274,9 @@ fn generate_single_trip_update(
 
             if let Some(sched_secs) = st.arrival_time_secs {
                 if let Ok(sched_ts) = get_scheduled_timestamp(date_str, sched_secs) {
-                    arrival_event.time = Some(sched_ts as i64 + propagated_delay as i64);
+                    let predicted = (sched_ts as i64 + propagated_delay as i64).max(current_time as i64);
+                    arrival_event.time = Some(predicted);
+                    arrival_event.delay = Some(clamp_delay(predicted - sched_ts as i64));
                 }
             }
             stu.arrival = Some(arrival_event);
@@ -251,11 +286,15 @@ fn generate_single_trip_update(
 
             if let Some(sched_secs) = st.departure_time_secs {
                 if let Ok(sched_ts) = get_scheduled_timestamp(date_str, sched_secs) {
-                    departure_event.time = Some(sched_ts as i64 + propagated_delay as i64);
+                    let predicted = (sched_ts as i64 + propagated_delay as i64).max(current_time as i64);
+                    departure_event.time = Some(predicted);
+                    departure_event.delay = Some(clamp_delay(predicted - sched_ts as i64));
                 }
             } else if let Some(sched_secs) = st.arrival_time_secs {
                 if let Ok(sched_ts) = get_scheduled_timestamp(date_str, sched_secs) {
-                    departure_event.time = Some(sched_ts as i64 + propagated_delay as i64);
+                    let predicted = (sched_ts as i64 + propagated_delay as i64).max(current_time as i64);
+                    departure_event.time = Some(predicted);
+                    departure_event.delay = Some(clamp_delay(predicted - sched_ts as i64));
                 }
             }
             stu.departure = Some(departure_event);
@@ -294,21 +333,25 @@ fn analyze_stop_motion(
     // Once the vehicle has clearly moved outside the hysteresis radius, treat
     // the final in-radius observation as the departure event. The wider exit
     // radius prevents ordinary GPS jitter from toggling dwell on/off.
-    if latest_distance >= DWELL_EXIT_RADIUS_METERS {
-        let departure_timestamp = positions
-            .iter()
-            .rev()
-            .find(|p| {
-                haversine_distance(p.lat, p.lon, stop_lat, stop_lon) <= DWELL_ENTER_RADIUS_METERS
-            })
-            .map(|p| p.timestamp);
-
-        return StopMotionEvidence {
-            dwelling: false,
-            departure_timestamp,
-        };
+    let mut last_inside = None;
+    for p in &positions {
+        let distance = haversine_distance(p.lat, p.lon, stop_lat, stop_lon);
+        if distance <= DWELL_ENTER_RADIUS_METERS {
+            last_inside = Some(p.timestamp);
+        } else if distance >= DWELL_EXIT_RADIUS_METERS && last_inside.is_some() {
+            // First departure from this occurrence is immutable, even if the
+            // trip passes the same location again.
+            return StopMotionEvidence { dwelling: false, departure_timestamp: last_inside };
+        }
     }
-
+    if latest_distance >= DWELL_EXIT_RADIUS_METERS {
+        return StopMotionEvidence::default();
+    }
+    if state.stationary_anchor.as_ref().is_some_and(|anchor| {
+        haversine_distance(anchor.lat, anchor.lon, stop_lat, stop_lon) <= DWELL_ENTER_RADIUS_METERS
+    }) {
+        return StopMotionEvidence { dwelling: true, departure_timestamp: None };
+    }
     if latest_distance > DWELL_ENTER_RADIUS_METERS {
         return StopMotionEvidence::default();
     }
@@ -414,6 +457,61 @@ mod tests {
         let evidence = analyze_stop_motion(&state, stop, 2_000, 2_015);
         assert!(!evidence.dwelling);
         assert_eq!(evidence.departure_timestamp, Some(2_005));
+    }
+
+    #[test]
+    fn hold_retains_arrival_and_advances_departure_and_next_stop() {
+        use crate::gtfs::{GtfsData, Stop, StopTime, Trip};
+        use crate::matcher::history::ConfirmedProgress;
+        use std::collections::HashMap;
+        let date = "20261224";
+        let scheduled = 11 * 3600 + 10 * 60;
+        let start = get_scheduled_timestamp(date, scheduled + 12 * 60).unwrap();
+        let mut stops = HashMap::new();
+        let mut stop_times = Vec::new();
+        for (idx, lat) in [33.651, 33.65, 33.648].into_iter().enumerate() {
+            let id = idx.to_string();
+            stops.insert(id.clone(), Stop {
+                id: id.clone(), name: id.clone(), lat, lon: -117.83,
+            });
+            let secs = scheduled - 60 + idx as u32 * 60;
+            stop_times.push(StopTime {
+                stop_id: id, sequence: idx as u32 + 1,
+                arrival_time: String::new(), departure_time: String::new(),
+                arrival_time_secs: Some(secs), departure_time_secs: Some(secs),
+            });
+        }
+        let trip = Trip::new("trip".into(), "IC".into(), "weekday".into(),
+            "block".into(), stop_times, &stops);
+        let gtfs = GtfsData::new(stops, vec![trip], HashMap::new(), vec![0], vec![]);
+        let mut state = VehicleState::new("1840".into());
+        state.assigned_trip_id = Some("trip".into());
+        state.assigned_start_date = Some(date.into());
+        state.add_position(33.65, -117.83, None, start);
+        state.confirmed_progress = Some(ConfirmedProgress {
+            stop_index: 1, position: state.position_history.back().unwrap().clone(),
+        });
+        state.matched_stop_timestamps = vec![None, Some(start), None];
+        for offset in (5..=120).step_by(5) {
+            state.add_position(33.65, -117.83, None, start + offset);
+        }
+        let update = generate_single_trip_update(&gtfs, &state, "trip", start + 120).unwrap();
+        let times = &update.stop_time_update;
+        assert!(times[0].arrival.is_none()); // unknown historical stop
+        assert_eq!(times[1].arrival.as_ref().unwrap().delay, Some(12 * 60));
+        assert_eq!(times[1].departure.as_ref().unwrap().delay, Some(14 * 60));
+        assert_eq!(times[2].arrival.as_ref().unwrap().delay, Some(14 * 60));
+        assert!(generate_single_trip_update(&gtfs, &state, "trip", start + 241).is_none());
+
+        // The bus has departed but is now holding between stations; the
+        // previously propagated ETA must not fall behind the current clock.
+        for offset in (125..=480).step_by(5) {
+            state.add_position(33.649, -117.83, None, start + offset);
+        }
+        let update = generate_single_trip_update(&gtfs, &state, "trip", start + 480).unwrap();
+        assert_eq!(update.stop_time_update[1].arrival.as_ref().unwrap().time, Some(start as i64));
+        assert!(update.stop_time_update[2].arrival.as_ref().unwrap().time.unwrap() >= (start + 480) as i64);
+        assert!(update.stop_time_update[2].departure.as_ref().unwrap().time.unwrap() >= (start + 480) as i64);
     }
 
     #[test]

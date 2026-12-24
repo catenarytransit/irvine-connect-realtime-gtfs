@@ -627,6 +627,17 @@ fn perform_global_assignment_at(
                 }
             }
         }
+    } else {
+        // An empty graph is not evidence that the old assignment remains
+        // valid. Keep only independently established reservations.
+        for vehicle_id in &vehicle_ids {
+            if reservations.values().any(|id| id == vehicle_id) {
+                continue;
+            }
+            if let Some(state) = state_manager.get_mut(vehicle_id) {
+                state.clear_for_new_trip();
+            }
+        }
     }
 }
 
@@ -1162,7 +1173,20 @@ mod tests {
     }
 
     #[test]
-    fn absent_bus_cannot_reserve_an_active_buss_trip() {
+    fn cold_start_stationary_does_not_guess_between_directions() {
+        let gtfs = loop_trip();
+        let start = "2026-12-24T19:22:00Z".parse::<Timestamp>().unwrap().as_second() as u64;
+        let mut state = VehicleState::new("1840".into());
+        for offset in (0..=60).step_by(5) {
+            state.add_position(33.65, -117.83, None, start + offset);
+        }
+        let mut manager = crate::matcher::VehicleStateManager::mock_with_state(state);
+        perform_global_assignment_at(&mut manager, &gtfs, start + 60, None);
+        assert!(manager.get("1840").unwrap().assigned_trip_id.is_none());
+    }
+
+    #[test]
+    fn absent_bus_cannot_reserve_an_active_bus_trip() {
         let gtfs = loop_trip();
         let start = "2026-12-24T19:22:00Z".parse::<Timestamp>().unwrap().as_second() as u64;
         let mut state = seeded_vehicle(start);

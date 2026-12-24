@@ -165,8 +165,16 @@ pub fn viterbi_score_anchored(
         let mut step_best_j = window_center;
         let mut step_best_log = f64::NEG_INFINITY;
 
-        let j_lo = window_center.saturating_sub(STATE_WINDOW);
-        let j_hi = (window_center + STATE_WINDOW + 1).min(num_stops);
+        // Without a confirmed anchor retain both occurrences of an
+        // overlapping road until subsequent movement disambiguates them.
+        // Limit predecessor distance instead of pruning around the current
+        // best stop (which may still be in the wrong direction).
+        let (j_lo, j_hi) = if anchor.is_some() {
+            (window_center.saturating_sub(STATE_WINDOW),
+             (window_center + STATE_WINDOW + 1).min(num_stops))
+        } else {
+            (0, num_stops)
+        };
 
         for j in j_lo..j_hi {
             if let Some(a) = anchor {
@@ -191,7 +199,8 @@ pub fn viterbi_score_anchored(
             let mut best_prev_log = f64::NEG_INFINITY;
             let mut best_prev_i = j;
 
-            for i in j_lo..i_hi {
+            let i_lo = j_lo.max(j.saturating_sub(STATE_WINDOW));
+            for i in i_lo..i_hi {
                 if prev_log_prob[i] == f64::NEG_INFINITY {
                     continue;
                 }

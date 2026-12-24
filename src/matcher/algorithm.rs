@@ -1,13 +1,15 @@
 use crate::gtfs::{GtfsData, Trip};
-use crate::matcher::history::VehicleState;
-use crate::matcher::proximity::{find_nearest_stop_on_trip, haversine_distance};
+use crate::matcher::history::{ConfirmedProgress, VehicleState};
+use crate::matcher::proximity::{cross_track_distance, find_nearest_stop_on_trip, haversine_distance};
 use crate::timezone;
 use jiff::{Timestamp, civil::Date};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIN_POSITIONS_FOR_MATCHING: usize = 5;
 const CONFIDENCE_THRESHOLD: f64 = 0.05;
+const STABLE_CONFIDENCE: f64 = 0.15;
+const RECOVERY_DISTANCE_METERS: f64 = 200.0;
 const TIME_WINDOW_MINUTES: i32 = 90;
 
 const TERMINUS_LAT: f64 = 33.656831556;
@@ -70,11 +72,65 @@ pub fn update_vehicle_state(
 pub fn perform_global_assignment(
     state_manager: &mut crate::matcher::VehicleStateManager,
     gtfs: &GtfsData,
+    active_ids: &HashSet<String>,
 ) {
-    let vehicle_ids: Vec<String> = state_manager
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)
+        .unwrap_or_default().as_secs();
+    perform_global_assignment_at(state_manager, gtfs, now, Some(active_ids));
+}
+
+fn perform_global_assignment_at(
+    state_manager: &mut crate::matcher::VehicleStateManager,
+    gtfs: &GtfsData,
+    now: u64,
+    active_ids: Option<&HashSet<String>>,
+) {
+    let mut vehicle_ids: Vec<String> = state_manager
         .all_states()
         .map(|s| s.vehicle_id.clone())
         .collect();
+    vehicle_ids.sort();
+    for vehicle_id in &vehicle_ids {
+        if let Some(state) = state_manager.get_mut(vehicle_id) {
+            if !state.is_fresh(now) {
+                state.expire_tracking();
+            }
+        }
+    }
+
+    // Absent vehicles must not compete for trips with buses in this snapshot.
+    // Keep their history for short dropouts, but exclude them from this solve.
+    if let Some(active_ids) = active_ids {
+        vehicle_ids.retain(|id| active_ids.contains(id));
+    }
+
+    // Reserve established trip instances before MCMF. A stopped vehicle must
+    // not lose its assignment merely to increase the number of matched buses.
+    let mut reservations = HashMap::<(String, String), String>::new();
+    for vehicle_id in &vehicle_ids {
+        if vehicle_id.starts_with("20") && vehicle_id.len() == 5 {
+            continue;
+        }
+        let Some(state) = state_manager.get(vehicle_id) else { continue };
+        let (Some(trip_id), Some(date), Some(progress)) = (
+            &state.assigned_trip_id, &state.assigned_start_date, &state.confirmed_progress
+        ) else { continue };
+        let Some(trip) = gtfs.get_trip_by_id(trip_id) else { continue };
+        if state.trip_confidence < STABLE_CONFIDENCE
+            || progress.stop_index >= trip.stop_times.len()
+            || state.matched_stop_timestamps.len() != trip.stop_times.len()
+        {
+            continue;
+        }
+        // At the terminal, release only once the vehicle actually moves away.
+        // Elsewhere, retain the trip as long as recent observations are
+        // compatible with its remaining route; recovery is still possible.
+        if state.stationary_anchor.is_none() && !recent_progress_compatible(state, trip) {
+            continue;
+        }
+        let key = (trip_id.clone(), date.clone());
+        reservations.entry(key).or_insert_with(|| vehicle_id.clone());
+    }
 
     let mut all_matches: Vec<CandidateMatch> = Vec::new();
     let mut fallback_routes = HashMap::new();
@@ -87,6 +143,24 @@ pub fn perform_global_assignment(
         }
 
         if let Some(state_ref) = state_manager.get(vehicle_id) {
+            if !state_ref.is_fresh(now) {
+                continue;
+            }
+            let reservation = state_ref.assigned_trip_id.as_ref()
+                .zip(state_ref.assigned_start_date.as_ref())
+                .is_some_and(|(trip, date)| {
+                    reservations.get(&(trip.clone(), date.clone())) == Some(vehicle_id)
+                });
+            if reservation && state_ref.stationary_anchor.is_some() {
+                all_matches.push(CandidateMatch {
+                    score: state_ref.trip_confidence,
+                    vehicle_id: vehicle_id.clone(),
+                    trip_id: state_ref.assigned_trip_id.clone().unwrap(),
+                    service_date: state_ref.assigned_start_date.clone().unwrap(),
+                    matched_stops: state_ref.matched_stop_timestamps.clone(),
+                });
+                continue;
+            }
             let mut state = state_ref.clone();
 
             // Hide older position history from the algorithm, preserving it only for updates
@@ -152,6 +226,9 @@ pub fn perform_global_assignment(
                 let raw_terminus_visits = find_raw_terminus_visits(&state);
 
                 for trip in &candidates {
+                    if reservation && state.assigned_trip_id.as_deref() != Some(trip.trip_id.as_str()) {
+                        continue;
+                    }
                     // Classify visits specific to THIS trip
                     let terminus_visits =
                         classify_terminus_visits_for_trip(&state, trip, &raw_terminus_visits);
@@ -160,10 +237,13 @@ pub fn perform_global_assignment(
                     let (mut score, transition_detected, matched_stops) =
                         score_trip_with_segmentation(&state, trip, segment_start, &terminus_visits);
 
+                    if reservation && state.assigned_trip_id.as_deref() == Some(trip.trip_id.as_str()) {
+                        score = score.max(state.trip_confidence);
+                    }
                     if score > 0.0 {
                         // Stability bonus for staying on same trip
-                        if state.assigned_trip_id.as_deref() == Some(&trip.trip_id) {
-                            score += 0.05;
+                        if !reservation && state.assigned_trip_id.as_deref() == Some(&trip.trip_id) {
+                            score = (score + 0.05).min(1.0);
                         }
 
                         // Transition bonus
@@ -214,7 +294,10 @@ pub fn perform_global_assignment(
 
                         let delta = trip_start_mins as i32 - current_mins as i32;
 
-                        let service_date = if delta > 720 {
+                        let service_date = if state.assigned_trip_id.as_deref() == Some(trip.trip_id.as_str())
+                            && state.confirmed_progress.is_some() {
+                            state.assigned_start_date.clone().unwrap_or_else(|| now.strftime("%Y%m%d").to_string())
+                        } else if delta > 720 {
                             // More than 12 hours ahead -> Previous Day (e.g. 25:00 trip at 01:00)
                             now.date()
                                 .yesterday()
@@ -260,6 +343,14 @@ pub fn perform_global_assignment(
             }
         }
     }
+
+    // Reserved trip instances are exclusive even when a second bus is
+    // closer to them. Reject below-threshold edges before solving, not after.
+    all_matches.retain(|candidate| {
+        candidate.score >= CONFIDENCE_THRESHOLD
+            && reservations.get(&(candidate.trip_id.clone(), candidate.service_date.clone()))
+                .is_none_or(|id| id == &candidate.vehicle_id)
+    });
 
     // Min-Cost Max-Flow Assignment
     let mut unique_trips = HashSet::new();
@@ -370,6 +461,12 @@ pub fn perform_global_assignment(
             }
 
             if let Some(state) = state_manager.get(vehicle_id) {
+                if !state.is_fresh(now) {
+                    continue;
+                }
+                if reservations.values().any(|id| id == vehicle_id) {
+                    continue;
+                }
                 if let Some(last_pos) = state.position_history.back() {
                     let la_time = Timestamp::from_second(last_pos.timestamp as i64)
                         .ok()
@@ -398,8 +495,9 @@ pub fn perform_global_assignment(
                             for &idx in active_trips {
                                 let trip = &gtfs.trips[idx];
                                 let date_str = now.strftime("%Y%m%d").to_string();
-                                if assigned_trips
-                                    .contains(&(trip.trip_id.clone(), date_str.clone()))
+                                let key = (trip.trip_id.clone(), date_str.clone());
+                                if assigned_trips.contains(&key)
+                                    || reservations.get(&key).is_some_and(|id| id != vehicle_id)
                                 {
                                     continue;
                                 }
@@ -468,8 +566,9 @@ pub fn perform_global_assignment(
 
                 if let Some(assignment) = final_assignments.get(vehicle_id) {
                     let trip_id = &assignment.trip_id;
-                    let is_same_trip = state.assigned_trip_id.as_ref() == Some(trip_id);
-                    let is_block_transition =
+                    let is_same_trip = state.assigned_trip_id.as_ref() == Some(trip_id)
+                        && state.assigned_start_date.as_ref() == Some(&assignment.start_date);
+                    let is_block_transition = !is_same_trip &&
                         state.assigned_trip_id.as_ref().map_or(false, |curr| {
                             gtfs.get_next_trip_in_block(curr)
                                 .map(|n| &n.trip_id == trip_id)
@@ -486,39 +585,24 @@ pub fn perform_global_assignment(
                         state.route_id = assignment.route_id.clone();
                         state.assigned_start_date = Some(assignment.start_date.clone());
                         state.trip_confidence = assignment.score;
-                        state.replace_matched_stops(&assignment.matched_stops);
+                        apply_confirmed_matches(state, &assignment.matched_stops);
                     } else if !is_same_trip {
+                        state.confirmed_progress = None;
+                        state.matched_stop_timestamps.clear();
                         state.assigned_trip_id = Some(trip_id.clone());
                         state.route_id = assignment.route_id.clone();
                         state.assigned_start_date = Some(assignment.start_date.clone());
                         state.trip_confidence = assignment.score;
-                        state.replace_matched_stops(&assignment.matched_stops);
+                        apply_confirmed_matches(state, &assignment.matched_stops);
                     } else {
                         state.trip_confidence = assignment.score;
-
-                        // Existing state files predate the cached matched-stop field. Seed
-                        // it once from the retained history so a restart does not lose
-                        // already-visited stop timestamps. Normal polling only merges the
-                        // winning recent match and never reruns full-history Viterbi.
-                        if state.matched_stop_timestamps.is_empty() {
-                            if let Some(trip) = gtfs.get_trip_by_id(trip_id) {
-                                let full_history_matches = {
-                                    let history_slice: Vec<_> =
-                                        state.position_history.iter().collect();
-                                    crate::matcher::viterbi::viterbi_score(
-                                        &history_slice,
-                                        trip,
-                                        &assignment.start_date,
-                                    )
-                                    .matched_stops
-                                };
-                                state.replace_matched_stops(&full_history_matches);
-                            } else {
-                                state.replace_matched_stops(&assignment.matched_stops);
-                            }
-                        } else {
-                            state.merge_matched_stops(&assignment.matched_stops);
+                        // Old persisted caches did not require stop proximity.
+                        // Rebuild once from newly verified observations rather
+                        // than trusting contradictory historical timestamps.
+                        if state.confirmed_progress.is_none() {
+                            state.matched_stop_timestamps.clear();
                         }
+                        apply_confirmed_matches(state, &assignment.matched_stops);
 
                         if state.route_id.is_none() {
                             state.route_id = assignment.route_id.clone();
@@ -531,6 +615,7 @@ pub fn perform_global_assignment(
                         state.assigned_start_date = None;
                         state.trip_confidence = 0.0;
                         state.matched_stop_timestamps.clear();
+                        state.confirmed_progress = None;
                         if let Some(r) = fallback_routes.get(vehicle_id) {
                             state.route_id = Some(r.clone());
                         }
@@ -543,6 +628,50 @@ pub fn perform_global_assignment(
             }
         }
     }
+}
+
+/// Accept only chronological forward stop arrivals. Persist the actual GPS
+/// position as the next Viterbi seed, independently of the rolling history.
+fn apply_confirmed_matches(state: &mut VehicleState, matches: &[Option<u64>]) {
+    if matches.is_empty() {
+        return;
+    }
+    state.merge_matched_stops(matches);
+    let Some(idx) = state.matched_stop_timestamps.iter().rposition(Option::is_some) else { return };
+    if state.confirmed_progress.as_ref().is_some_and(|p| p.stop_index >= idx) {
+        return;
+    }
+    let timestamp = state.matched_stop_timestamps[idx].unwrap();
+    if let Some(position) = state.position_history.iter().find(|p| p.timestamp == timestamp) {
+        state.confirmed_progress = Some(ConfirmedProgress { stop_index: idx, position: position.clone() });
+    }
+}
+
+// Stop-to-stop chords are an approximation (not GTFS shapes). Require
+// sustained contradictory motion before releasing a nonterminal reservation.
+fn recent_progress_compatible(state: &VehicleState, trip: &Trip) -> bool {
+    let Some(progress) = &state.confirmed_progress else { return false };
+    let idx = progress.stop_index;
+    if idx + 1 >= trip.stop_coords.len() {
+        // Completed trip: retain through the dwell, release on departure.
+        return state.position_history.back().is_some_and(|p| {
+            haversine_distance(p.lat, p.lon, progress.position.lat, progress.position.lon) <= 35.0
+        });
+    }
+    state.position_history.iter().rev().take(3).any(|p| {
+        // Only the next few stop intervals are eligible, not a remote
+        // occurrence of the same road later in the loop.
+        let end = (idx + 5).min(trip.stop_coords.len());
+        trip.stop_coords[idx..end].windows(2).any(|pair| {
+            match (pair[0], pair[1]) {
+                (Some((a_lat, a_lon)), Some((b_lat, b_lon))) => {
+                    cross_track_distance(p.lat, p.lon, a_lat, a_lon, b_lat, b_lon).0
+                        <= RECOVERY_DISTANCE_METERS
+                }
+                _ => false
+            }
+        })
+    })
 }
 
 /// Find all positions where the vehicle was at or near the terminus (location only)
@@ -636,12 +765,31 @@ fn score_trip_with_segmentation(
         return (0.0, false, Vec::new());
     }
 
+    let anchor = state.confirmed_progress.as_ref().filter(|p| {
+        state.assigned_trip_id.as_deref() == Some(trip.trip_id.as_str())
+            && p.stop_index < trip.stop_times.len()
+    });
     let start_idx = segment_start.unwrap_or(0);
-    if state.position_history.len() - start_idx < MIN_POSITIONS_FOR_MATCHING {
-        return (0.0, false, Vec::new());
+    let history_slice: Vec<_> = if let Some(anchor) = anchor {
+        std::iter::once(&anchor.position)
+            .chain(state.position_history.iter().filter(|p| p.timestamp > anchor.position.timestamp))
+            .collect()
+    } else {
+        state.position_history.iter().skip(start_idx).collect()
+    };
+    if anchor.is_none() {
+        if history_slice.len() < MIN_POSITIONS_FOR_MATCHING {
+            return (0.0, false, Vec::new());
+        }
+        // A cold-start stationary fix cannot distinguish the two sides of a
+        // loop. Wait for movement instead of inventing a confident arrival.
+        let first = history_slice[0];
+        if !history_slice.iter().any(|p| {
+            haversine_distance(first.lat, first.lon, p.lat, p.lon) > 35.0
+        }) {
+            return (0.0, false, Vec::new());
+        }
     }
-
-    let history_slice: Vec<_> = state.position_history.iter().skip(start_idx).collect();
 
     let date_str = if let Some(d) = &state.assigned_start_date {
         d.clone()
@@ -658,7 +806,9 @@ fn score_trip_with_segmentation(
     };
 
     // Run Viterbi matching
-    let viterbi_result = crate::matcher::viterbi::viterbi_score(&history_slice, trip, &date_str);
+    let viterbi_result = crate::matcher::viterbi::viterbi_score_anchored(
+        &history_slice, trip, &date_str, anchor
+    );
 
     if viterbi_result.score == 0.0 {
         return (0.0, false, viterbi_result.matched_stops);
@@ -932,6 +1082,128 @@ impl MinCostMaxFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn loop_trip() -> GtfsData {
+        use crate::gtfs::{Stop, StopTime};
+        // Stop 0 (OB) and stop 4 (IB) are on opposite sides of the road,
+        // separated by a long loop in route order.
+        let coords = [
+            (33.65, -117.83010),
+            (33.653, -117.83010),
+            (33.653, -117.83000),
+            (33.651, -117.83000),
+            (33.65, -117.83000),
+            (33.649, -117.83000),
+            (33.648, -117.83000),
+        ];
+        let mut stops = HashMap::new();
+        let mut stop_times = Vec::new();
+        for (idx, (lat, lon)) in coords.into_iter().enumerate() {
+            let id = idx.to_string();
+            stops.insert(id.clone(), Stop { id: id.clone(), name: id.clone(), lat, lon });
+            let scheduled = 10 * 3600 + 42 * 60 + idx as u32 * 7 * 60;
+            stop_times.push(StopTime {
+                stop_id: id,
+                sequence: idx as u32 + 1,
+                arrival_time: String::new(),
+                arrival_time_secs: Some(scheduled),
+                departure_time: String::new(),
+                departure_time_secs: Some(scheduled),
+            });
+        }
+        let trip = Trip::new("loop".into(), "IC".into(), "weekday".into(), "block".into(), stop_times, &stops);
+        let other = Trip::new("other".into(), "IC".into(), "weekday".into(), "other".into(), trip.stop_times.clone(), &stops);
+        GtfsData::new(stops, vec![trip, other], HashMap::new(), vec![0, 1], vec![0, 1])
+    }
+
+    fn seeded_vehicle(start: u64) -> VehicleState {
+        let mut state = VehicleState::new("1840".into());
+        state.add_position(33.65, -117.83000, Some(180.0), start);
+        state.assigned_trip_id = Some("loop".into());
+        state.assigned_start_date = Some("20261224".into());
+        state.trip_confidence = 0.4;
+        let mut matches = vec![None; 7];
+        matches[4] = Some(start);
+        apply_confirmed_matches(&mut state, &matches);
+        state
+    }
+
+    #[test]
+    fn retains_inbound_progress_past_rolling_history_and_resumes_forward() {
+        let gtfs = loop_trip();
+        let start = "2026-12-24T19:22:00Z".parse::<Timestamp>().unwrap().as_second() as u64;
+        let mut state = seeded_vehicle(start);
+        for offset in (5..=20 * 60).step_by(5) {
+            // GPS jitter towards the outbound lane must not reset route progress.
+            state.add_position(33.65, -117.83004, None, start + offset);
+        }
+        assert!(state.stationary_anchor.is_some());
+        // Simulate a process restart with the serialized state.
+        let state: VehicleState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let mut manager = crate::matcher::VehicleStateManager::mock_with_state(state);
+        perform_global_assignment_at(&mut manager, &gtfs, start + 20 * 60, None);
+        let state = manager.get("1840").unwrap();
+        assert_eq!(state.assigned_trip_id.as_deref(), Some("loop"));
+        assert_eq!(state.confirmed_progress.as_ref().unwrap().stop_index, 4);
+        assert_eq!(state.matched_stop_timestamps[4], Some(start));
+        assert!(state.matched_stop_timestamps[..4].iter().all(Option::is_none));
+
+        let state = manager.get_mut("1840").unwrap();
+        state.add_position(33.6495, -117.83000, Some(180.0), start + 1205);
+        state.add_position(33.6490, -117.83000, Some(180.0), start + 1210);
+        assert!(state.stationary_anchor.is_none());
+        perform_global_assignment_at(&mut manager, &gtfs, start + 1210, None);
+        let state = manager.get("1840").unwrap();
+        assert_eq!(state.assigned_trip_id.as_deref(), Some("loop"));
+        assert_eq!(state.confirmed_progress.as_ref().unwrap().stop_index, 5);
+        assert_eq!(state.matched_stop_timestamps[4], Some(start));
+        assert!(state.matched_stop_timestamps[5].is_some());
+    }
+
+    #[test]
+    fn absent_bus_cannot_reserve_an_active_buss_trip() {
+        let gtfs = loop_trip();
+        let start = "2026-12-24T19:22:00Z".parse::<Timestamp>().unwrap().as_second() as u64;
+        let mut state = seeded_vehicle(start);
+        for offset in (5..=30).step_by(5) {
+            state.add_position(33.65, -117.83, None, start + offset);
+        }
+        let mut ghost = state.clone();
+        ghost.vehicle_id = "000".into();
+        let mut manager = crate::matcher::VehicleStateManager::mock_with_state(state);
+        *manager.get_or_create("000") = ghost;
+        let active = HashSet::from(["1840".to_string()]);
+        perform_global_assignment_at(&mut manager, &gtfs, start + 30, Some(&active));
+        assert_eq!(manager.get("1840").unwrap().assigned_trip_id.as_deref(), Some("loop"));
+    }
+
+    #[test]
+    fn stale_tracking_cannot_reserve_a_trip() {
+        let gtfs = loop_trip();
+        let start = 1_000;
+        let state = seeded_vehicle(start);
+        let mut manager = crate::matcher::VehicleStateManager::mock_with_state(state);
+        perform_global_assignment_at(&mut manager, &gtfs, start + 121, None);
+        let state = manager.get("1840").unwrap();
+        assert!(state.assigned_trip_id.is_none());
+        assert!(state.confirmed_progress.is_none());
+    }
+
+    #[test]
+    fn stop_cache_cannot_backfill_replayed_or_nonchronological_matches() {
+        let mut state = seeded_vehicle(1_000);
+        let mut matches = vec![None; 7];
+        matches[0] = Some(1_005);
+        matches[4] = Some(1_020);
+        matches[5] = Some(990);
+        state.merge_matched_stops(&matches);
+        assert_eq!(state.matched_stop_timestamps[0], None);
+        assert_eq!(state.matched_stop_timestamps[4], Some(1_000));
+        assert_eq!(state.matched_stop_timestamps[5], None);
+        assert!(!state.add_position(33.65, -117.83, None, 999));
+        assert!(!state.add_position(33.65, -117.83, None, 1_000));
+    }
 
     #[test]
     fn test_min_cost_max_flow_global_opt() {

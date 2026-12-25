@@ -6,16 +6,17 @@ edition = "2024"
 [dependencies]
 jiff = { version = "0.2.39", default-features = false, features = ["std", "serde"] }
 gtfs-realtime = "0.2.0"
-gtfs-structures = "0.47.0"
+gtfs-structures = { version = "0.52.0", default-features = false }
 reqwest = { version = "0.13.1", features = ["stream", "socks"] }
 tokio = { version = "1.49.0", features = ["full", "sync", "time"] }
 axum = "0.8"
 prost = "0.14"
-zip = "2.0"
-csv = "1.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4", features = ["derive", "env"] }
 rand = "0.8"
 tower-http = { version = "0.6.8", features = ["cors"] }
 tikv-jemallocator = "0.7.0"
+
+[dev-dependencies]
+zip = { version = "2.0", default-features = false }
